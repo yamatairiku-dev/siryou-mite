@@ -878,3 +878,108 @@ describe("結果コードと利用者向けメッセージ", () => {
     ).toThrow();
   });
 });
+
+describe("ブラウザとparserの解釈のずれ(レビュー指摘)", () => {
+  it("SVGの`set`・`animate`で後から設定される`href`の禁止schemeを拒否する", () => {
+    for (const animation of [
+      '<set attributeName="href" to="ms-settings:privacy"/>',
+      '<set attributeName="xlink:href" to="ms-settings:privacy"/>',
+      '<animate attributeName="href" values="#a;ms-settings:privacy" dur="1s"/>',
+      '<animate attributeName="href" from="#a" to="file:///c:/x" dur="1s"/>',
+    ]) {
+      const result = inspect(
+        documentWith(`<svg><a href="#a">${animation}<text>x</text></a></svg>`),
+      );
+      expect(result.accepted).toBe(false);
+      expect(result.rejectionCodes).toContain("forbidden_link_scheme");
+    }
+  });
+
+  it("アニメーションで設定される`href`の外部参照と相対参照も拒否する", () => {
+    expect(
+      inspect(
+        documentWith(
+          '<svg><image href="#i"><set attributeName="href" to="https://example.com/a.png"/></image></svg>',
+        ),
+      ).rejectionCodes,
+    ).toEqual(["external_resource"]);
+    expect(
+      inspect(
+        documentWith('<svg><a href="#a"><set attributeName="href" to="next.html"/></a></svg>'),
+      ).rejectionCodes,
+    ).toEqual(expect.arrayContaining(["relative_link", "external_resource"]));
+  });
+
+  it("`href`以外の属性のアニメーションと同一文書内への書き換えは受け入れる", () => {
+    const result = inspect(
+      documentWith(
+        '<svg><rect width="10" height="10"><animate attributeName="width" values="10;ms-settings:x" dur="1s"/></rect>' +
+          '<a href="#a"><set attributeName="href" to="#b"/><text>x</text></a></svg>',
+      ),
+    );
+    expect(result.accepted).toBe(true);
+  });
+
+  it("`select`の中のリンクと外部resourceも検査する", () => {
+    expect(
+      inspect(documentWith('<select><a href="ms-settings:privacy">x</a></select>'))
+        .rejectionCodes,
+    ).toEqual(["forbidden_link_scheme"]);
+    expect(
+      inspect(
+        documentWith('<SELECT name=s><div><img src="https://example.com/a.png"></div></SELECT>'),
+      ).rejectionCodes,
+    ).toEqual(["external_resource"]);
+    expect(
+      inspect(
+        documentWith(
+          '<table><tr><td><select><a href="data:text/html,x">x</a></select></td></tr></table>',
+        ),
+      ).rejectionCodes,
+    ).toEqual(["forbidden_link_scheme"]);
+  });
+
+  it("`select`の中の`iframe srcdoc`も検査する", () => {
+    expect(
+      inspect(
+        documentWith(
+          '<select><iframe srcdoc="<a href=&quot;ms-settings:x&quot;>x</a>"></iframe></select>',
+        ),
+      ).rejectionCodes,
+    ).toEqual(["forbidden_link_scheme"]);
+  });
+
+  it("通常の`select`は受け入れ、構文の警告も増やさない", () => {
+    const result = inspect(
+      documentWith(
+        '<label>選択<select name="s"><option value="1">一</option><optgroup label="g"><option>二</option></optgroup></select></label>',
+      ),
+    );
+    expect(result.accepted).toBe(true);
+    expect(result.warningCodes).toEqual([]);
+  });
+});
+
+describe("表示を偽装する文字(レビュー指摘)", () => {
+  it("ファイル名の双方向制御文字とゼロ幅文字を拒否する", () => {
+    for (const fileName of [
+      "資料\u202Elmth.exe.html",
+      "a\u2066b\u2069.html",
+      "a\u200Bb.html",
+      "a\u200Fb.html",
+      "\uFEFFa.html",
+    ]) {
+      expect(inspect("<p>a</p>", fileName).rejectionCodes).toEqual([
+        "invalid_file_name",
+      ]);
+    }
+  });
+
+  it("`title`の双方向制御文字とゼロ幅文字は取り除いて受け入れる", () => {
+    const result = inspect(
+      "<html><head><title>月次\u202E報告\u200B書</title></head><body>x</body></html>",
+    );
+    expect(result.accepted).toBe(true);
+    expect(result.title).toBe("月次報告書");
+  });
+});

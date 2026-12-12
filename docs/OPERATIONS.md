@@ -130,7 +130,7 @@ Maintenance Job用)。`services/`配下は`app/`をimportせず、共通の検�
 | `DATABASE_URL` | PostgreSQL接続文字列 | Azure上は`postgres://<Managed Identityの名前>@<server>.postgres.database.azure.com:5432/<DB名>`の形でpasswordを書かない(passwordを含めるとZod検証で拒否)。`entra`では`?sslmode=...`などのクエリ文字列も書かない(Zod検証で拒否。TLSはコード側で必須にしている) |
 | `DATABASE_AUTH` | DB認証方式(`password`/`entra`、既定`password`) | 本番・stagingは`entra`必須(`NODE_ENV=production`で`password`はZod検証で拒否)。`entra`ではManaged IdentityのEntra ID access tokenを接続ごとに取得してpasswordに使う |
 | `AZURE_CLIENT_ID` | user-assigned Managed IdentityのclientId | DB・Storageへの接続に使うidentityを指定する(`DefaultAzureCredential`が読む)。実行単位ごとに別のidentityを設定する |
-| `DISPLAY_ORIGIN` | Display(HTML表示サービス)のオリジン | Web・Displayで一致させる |
+| `DISPLAY_ORIGIN` | Display(HTML表示サービス)のオリジン | Web・Displayで一致させる。`APP_ORIGIN`と同じオリジンは起動時に拒否する。本番(`NODE_ENV=production`)では`APP_ORIGIN`とともに`https://`が必須 |
 | `AZURE_STORAGE_CONNECTION_STRING` | ローカル・開発用Blob/Queue接続文字列 | 本番では設定禁止(設定するとZod検証で拒否) |
 | `AZURE_STORAGE_ACCOUNT_NAME` | Storageアカウント名(Managed Identity用) | 本番で必須。`AZURE_STORAGE_CONNECTION_STRING`とは同時指定不可 |
 | `AZURE_STORAGE_CONTAINER` | HTML・プレビューを保存するcontainer名(既定`documents`) | 環境間で共有しない値へ変更可 |

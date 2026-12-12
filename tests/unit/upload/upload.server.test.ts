@@ -91,6 +91,11 @@ function createHarness(overrides: Partial<UploadDependencies> = {}): Harness {
   const tx = { query: async () => ({ rows: [] }) } as unknown as Queryable;
 
   const base: UploadDependencies = {
+    precheckUploadRate: async () => {
+      calls.push("precheck");
+      return { allowed: true };
+    },
+    maxConcurrentBodyReadsPerUser: 1,
     reserveUploadSlot: async () => {
       calls.push("reserve");
       return allowedDecision;
@@ -237,6 +242,7 @@ describe("正常系(設計 §10.1)", () => {
     const { harness } = await upload();
 
     expect(harness.calls).toEqual([
+      "precheck",
       "reserve",
       "saveHtml",
       "tx:begin",
@@ -546,6 +552,129 @@ describe("上限超過(設計 §6.1, §10.1(3))", () => {
       expect(harness.audits[0]).toMatchObject({ result: "denied", errorCategory });
     },
   );
+
+  it.each([
+    ["rate_limit_exceeded" as const, 30],
+    ["concurrent_upload_in_progress" as const, 60],
+  ])(
+    "頻度・同時実行の上限(%s)は本文を読む前に拒否する(レビュー指摘)",
+    async (reason, retryAfterSeconds) => {
+      let pulls = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1;
+          controller.enqueue(new Uint8Array(1024 * 1024).fill(0x61));
+        },
+      });
+
+      const { response, harness } = await upload(
+        { body: stream },
+        {
+          precheckUploadRate: async () => ({
+            allowed: false,
+            reason,
+            retryAfterSeconds,
+            errorCategory: "rate_limited",
+          }),
+        },
+      );
+
+      expect(response.status).toBe(429);
+      expect(response.headers.get("Retry-After")).toBe(String(retryAfterSeconds));
+      // `Request`はbodyの最初の塊を先読みすることがあるため、1回までは許容する。
+      expect(pulls).toBeLessThanOrEqual(1);
+      expect(harness.calls).not.toContain("reserve");
+      expect(harness.audits[0]).toMatchObject({
+        result: "denied",
+        errorCategory: "rate_limited",
+      });
+    },
+  );
+
+  it("事前判定が失敗した場合は本文を読まずに失敗として扱う", async () => {
+    const { response, harness } = await upload(
+      {},
+      {
+        precheckUploadRate: async () => {
+          throw new Error("db down");
+        },
+      },
+    );
+
+    expect(response.status).toBe(500);
+    expect(harness.calls).not.toContain("reserve");
+    expect(harness.audits[0]).toMatchObject({
+      result: "failed",
+      errorCategory: "database_failed",
+    });
+  });
+
+  it("同じ利用者が本文を送っている間の次の要求は、本文を読まずに拒否する(レビュー指摘)", async () => {
+    let finishFirstBody: () => void = () => {};
+    const firstBodyGate = new Promise<void>((resolve) => {
+      finishFirstBody = resolve;
+    });
+    const encoded = new TextEncoder().encode(acceptedHtml);
+    const slowStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        await firstBodyGate;
+        controller.enqueue(encoded);
+        controller.close();
+      },
+    });
+
+    const first = upload({ body: slowStream });
+    // 1件目が本文の読み込みで待っている間に2件目を送る。
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    let secondPulls = 0;
+    const secondStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        secondPulls += 1;
+        controller.enqueue(new Uint8Array(1024 * 1024).fill(0x61));
+      },
+    });
+    const second = await upload({ body: secondStream });
+
+    expect(second.response.status).toBe(429);
+    expect(second.response.headers.get("Retry-After")).toBe("1");
+    expect(secondPulls).toBeLessThanOrEqual(1);
+    expect(second.harness.calls).not.toContain("precheck");
+    expect(second.harness.audits[0]).toMatchObject({
+      result: "denied",
+      errorCategory: "rate_limited",
+    });
+
+    finishFirstBody();
+    expect((await first).response.status).toBe(201);
+
+    // 1件目が終われば、同じ利用者の次の要求は受け付ける。
+    expect((await upload()).response.status).toBe(201);
+  });
+
+  it("本文の読み込みが拒否・失敗で終わっても、次の要求を塞がない", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(1024 * 1024).fill(0x61));
+      },
+    });
+    expect((await upload({ body: stream })).response.status).toBe(413);
+
+    expect(
+      (
+        await upload(
+          {},
+          {
+            reserveUploadSlot: async () => {
+              throw new Error("db down");
+            },
+          },
+        )
+      ).response.status,
+    ).toBe(500);
+
+    expect((await upload()).response.status).toBe(201);
+  });
 
   it("上限判定に渡すbyte数は実際に読み込んだbyte数にする(QUESTIONS Q-012)", async () => {
     const reserved: { ownerSubjectId: string; byteSize: number }[] = [];

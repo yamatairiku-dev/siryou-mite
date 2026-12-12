@@ -275,22 +275,9 @@ export function evaluateUploadLimits(params: {
 }): UploadLimitEvaluation {
   const { byteSize, usage, limits } = params;
 
-  if (
-    usage.ownerInProgressAttemptCount >= limits.maxConcurrentUploadsPerUser
-  ) {
-    return {
-      allowed: false,
-      reason: "concurrent_upload_in_progress",
-      retryAfterSeconds: Math.max(0, usage.concurrencyRetryAfterSeconds),
-    };
-  }
-
-  if (usage.ownerRecentAttemptCount >= limits.uploadRateLimitPerMinute) {
-    return {
-      allowed: false,
-      reason: "rate_limit_exceeded",
-      retryAfterSeconds: Math.max(0, usage.rateRetryAfterSeconds),
-    };
+  const timeLimited = evaluateTimeBasedLimits({ usage, limits });
+  if (timeLimited) {
+    return timeLimited;
   }
 
   // これから1件増えるため、現在件数が上限に達していれば受け付けない。
@@ -332,6 +319,44 @@ export function evaluateUploadLimits(params: {
     systemWarning:
       systemTotalAfterUpload >= limits.systemBytesWarningThreshold,
   };
+}
+
+/**
+ * 時間で解消する上限(同時実行・頻度)だけの判定。本文を読む前の事前判定
+ * (`precheckUploadRate`)と本判定(`evaluateUploadLimits`)で同じ規則を使う。
+ * 上限に触れていなければ`null`を返す。
+ */
+export function evaluateTimeBasedLimits(params: {
+  usage: Pick<
+    UploadUsageSnapshot,
+    | "ownerInProgressAttemptCount"
+    | "ownerRecentAttemptCount"
+    | "rateRetryAfterSeconds"
+    | "concurrencyRetryAfterSeconds"
+  >;
+  limits: UploadLimits;
+}): Extract<UploadLimitEvaluation, { allowed: false }> | null {
+  const { usage, limits } = params;
+
+  if (
+    usage.ownerInProgressAttemptCount >= limits.maxConcurrentUploadsPerUser
+  ) {
+    return {
+      allowed: false,
+      reason: "concurrent_upload_in_progress",
+      retryAfterSeconds: Math.max(0, usage.concurrencyRetryAfterSeconds),
+    };
+  }
+
+  if (usage.ownerRecentAttemptCount >= limits.uploadRateLimitPerMinute) {
+    return {
+      allowed: false,
+      reason: "rate_limit_exceeded",
+      retryAfterSeconds: Math.max(0, usage.rateRetryAfterSeconds),
+    };
+  }
+
+  return null;
 }
 
 /* ------------------------------------------------------------------ *
@@ -592,6 +617,44 @@ export async function reserveUploadSlot(
   } finally {
     client.release();
   }
+}
+
+export type UploadPrecheckDecision = { allowed: true } | UploadSlotRejection;
+
+/**
+ * 本文を読む前の事前判定(設計 §10.1(3)を本文の読み込みより前に行う部分)。
+ *
+ * 容量の判定には実byte数が要るため、枠の確保(`reserveUploadSlot`)は本文を
+ * 読み切った後に行う(QUESTIONS Q-012, Q-013)。ただしそれだけでは、頻度や
+ * 同時実行の上限に触れている利用者の要求でも最大10MBの本文を読んでから拒否する
+ * ことになり、連打でWebのメモリとCPUを使わせられる。byte数に依存しない頻度と
+ * 同時実行だけを、本文を読む前にここで判定する。
+ *
+ * lockを取らない読み取りだけの判定のため、並行する要求の両方を通すことはある。
+ * 上限を守る判定はあくまで`reserveUploadSlot`で、ここは早く断るための前段である。
+ */
+export async function precheckUploadRate(
+  input: { ownerSubjectId: string },
+  limits: UploadLimits = uploadLimitsFromEnv(),
+  executor: Queryable = getPool(),
+): Promise<UploadPrecheckDecision> {
+  const ownerSubjectId = subjectIdSchema.parse(input.ownerSubjectId);
+  const usage = await getAttemptUsage(
+    executor,
+    ownerSubjectId,
+    limits.rateLimitWindowSeconds,
+  );
+  const evaluation = evaluateTimeBasedLimits({ usage, limits });
+
+  if (evaluation) {
+    return {
+      allowed: false,
+      reason: evaluation.reason,
+      retryAfterSeconds: evaluation.retryAfterSeconds,
+      errorCategory: auditErrorCategoryForRejection(evaluation.reason),
+    };
+  }
+  return { allowed: true };
 }
 
 /**

@@ -8,8 +8,12 @@
  *
  * ただし上限判定(手順3)に渡すbyte数は、`Content-Length`のような自己申告値では
  * なくstreaming上限で強制した実byte数でなければならない(QUESTIONS Q-012)。
- * そのため実装順としては、bodyを上限付きで読み切った直後に上限判定を行う
- * (10MBを超えるbodyはこの時点で中断済みで、DBへは触れない)。
+ * そのため上限判定を2段に分ける。
+ * - 本文を読む前: byte数に依存しない頻度・同時実行だけを判定する
+ *   (`precheckUploadRate`と、同じインスタンス内で本文を読んでいる要求の数)。
+ *   上限に触れている利用者の要求を、最大10MBの本文を読む前に断る。
+ * - 本文を上限付きで読み切った直後: 件数・容量を含むすべての上限を判定し、
+ *   枠を確保する(`reserveUploadSlot`。10MBを超えるbodyはこの時点で中断済み)。
  *
  * 失敗時の補償(設計 §10.2):
  * - DB登録に失敗した場合、保存済みの不完全なBlobを削除する(DBはrollbackされる)。
@@ -36,10 +40,13 @@ import {
 } from "~/lib/db/documents.server";
 import { withTransaction, type Queryable } from "~/lib/db/pool.server";
 import {
+  precheckUploadRate,
   releaseUploadSlot,
   reserveUploadSlot,
   type UploadLimitRejectionReason,
+  type UploadPrecheckDecision,
   type UploadSlotDecision,
+  type UploadSlotRejection,
 } from "~/lib/db/upload-limits.server";
 import { env } from "~/lib/env.server";
 import {
@@ -74,6 +81,16 @@ const UPLOAD_LOG_EVENT = "document_upload";
  * (トランザクション境界と呼び出し順をそのまま検証できるようにするため)。
  */
 export type UploadDependencies = {
+  /** 本文を読む前の頻度・同時実行の事前判定(読み取りだけで枠は確保しない)。 */
+  precheckUploadRate(input: {
+    ownerSubjectId: string;
+  }): Promise<UploadPrecheckDecision>;
+  /**
+   * 同じインスタンス内で、同じ利用者が同時に本文を読める要求の数。
+   * DBの事前判定は枠を確保しないため、並行して届いた要求は両方とも通り得る。
+   * その間に本文を読む要求の数をここで抑える。
+   */
+  maxConcurrentBodyReadsPerUser: number;
   reserveUploadSlot(input: {
     ownerSubjectId: string;
     byteSize: number;
@@ -100,6 +117,8 @@ export type UploadDependencies = {
 };
 
 export const defaultUploadDependencies: UploadDependencies = {
+  precheckUploadRate: (input) => precheckUploadRate(input),
+  maxConcurrentBodyReadsPerUser: env.MAX_CONCURRENT_UPLOADS_PER_USER,
   reserveUploadSlot: (input) => reserveUploadSlot(input),
   releaseUploadSlot: (params) => releaseUploadSlot(params),
   withTransaction: (run) => withTransaction(run),
@@ -180,6 +199,35 @@ function jsonResponse(body: unknown, status: number, headers: HeadersInit = {}) 
  * アップロード要求を処理する。認証に失敗した場合は`requireUser`が
  * ログイン画面へのredirect、権限不足は403 Responseをthrowする(設計 §7.1)。
  */
+/**
+ * 利用者ごとに、本文を読んでから枠の確保が決まるまでの要求の数(インスタンス内)。
+ * 枠を確保した後の同時実行はDBの`upload_attempts`で数える。
+ */
+const bodyReadsInProgress = new Map<string, number>();
+
+/** 本文を読み始めてよければ、終わったときに呼ぶ関数を返す。 */
+function enterBodyRead(ownerSubjectId: string, max: number): (() => void) | null {
+  const current = bodyReadsInProgress.get(ownerSubjectId) ?? 0;
+  if (current >= max) {
+    return null;
+  }
+  bodyReadsInProgress.set(ownerSubjectId, current + 1);
+
+  let left = false;
+  return () => {
+    if (left) {
+      return;
+    }
+    left = true;
+    const remaining = (bodyReadsInProgress.get(ownerSubjectId) ?? 1) - 1;
+    if (remaining <= 0) {
+      bodyReadsInProgress.delete(ownerSubjectId);
+    } else {
+      bodyReadsInProgress.set(ownerSubjectId, remaining);
+    }
+  };
+}
+
 export async function handleDocumentUpload(
   request: Request,
   overrides: Partial<UploadDependencies> = {},
@@ -332,41 +380,79 @@ export async function handleDocumentUpload(
     return tooLarge();
   }
 
-  // 設計 §10.1(4): streaming中に上限を超えた時点で中止する。
-  const body = await readBodyWithinLimit(request.body, maxBytes);
-  if (!body.ok) {
-    return tooLarge();
-  }
-  const bytes = body.bytes;
-
-  // 設計 §10.1(3): 件数・容量・頻度・同時実行の上限判定と枠の確保。
-  // 渡すbyte数はstreaming上限で強制した実byte数を使う(QUESTIONS Q-012)。
-  let decision: UploadSlotDecision;
-  try {
-    decision = await deps.reserveUploadSlot({
-      ownerSubjectId: user.id,
-      byteSize: bytes.byteLength,
-    });
-  } catch {
-    return reject({
+  const limitCheckFailed = () =>
+    reject({
       status: 500,
       message: "アップロードに失敗しました。時間をおいてやり直してください。",
       errorCategory: "database_failed",
       result: "failed",
     });
+  const rejectByLimit = (rejection: UploadSlotRejection) => {
+    const retryAfter =
+      rejection.retryAfterSeconds === null
+        ? {}
+        : { "Retry-After": String(Math.max(1, rejection.retryAfterSeconds)) };
+    return reject({
+      status: rejection.errorCategory === "quota_exceeded" ? 409 : 429,
+      message: uploadLimitMessages[rejection.reason],
+      errorCategory: rejection.errorCategory,
+      headers: retryAfter,
+    });
+  };
+
+  // 設計 §10.1(3)のうち、byte数に依存しない頻度・同時実行を本文より先に判定する。
+  // 上限に触れている要求は、最大10MBの本文をメモリへ読む前に断る。
+  const leaveBodyRead = enterBodyRead(
+    user.id,
+    deps.maxConcurrentBodyReadsPerUser,
+  );
+  if (!leaveBodyRead) {
+    return rejectByLimit({
+      allowed: false,
+      reason: "concurrent_upload_in_progress",
+      // 本文の読み込みは短時間で終わるため、すぐの再試行を案内する。
+      retryAfterSeconds: 1,
+      errorCategory: "rate_limited",
+    });
+  }
+
+  let decision: UploadSlotDecision;
+  let bytes: Uint8Array;
+  try {
+    let precheck: UploadPrecheckDecision;
+    try {
+      precheck = await deps.precheckUploadRate({ ownerSubjectId: user.id });
+    } catch {
+      return limitCheckFailed();
+    }
+    if (!precheck.allowed) {
+      return rejectByLimit(precheck);
+    }
+
+    // 設計 §10.1(4): streaming中に上限を超えた時点で中止する。
+    const body = await readBodyWithinLimit(request.body, maxBytes);
+    if (!body.ok) {
+      return tooLarge();
+    }
+    bytes = body.bytes;
+
+    // 設計 §10.1(3): 件数・容量・頻度・同時実行の上限判定と枠の確保。
+    // 渡すbyte数はstreaming上限で強制した実byte数を使う(QUESTIONS Q-012)。
+    try {
+      decision = await deps.reserveUploadSlot({
+        ownerSubjectId: user.id,
+        byteSize: bytes.byteLength,
+      });
+    } catch {
+      return limitCheckFailed();
+    }
+  } finally {
+    // 枠を確保した後の同時実行はDBの予約で数えるため、ここで抜ける。
+    leaveBodyRead();
   }
 
   if (!decision.allowed) {
-    const retryAfter =
-      decision.retryAfterSeconds === null
-        ? {}
-        : { "Retry-After": String(Math.max(1, decision.retryAfterSeconds)) };
-    return reject({
-      status: decision.errorCategory === "quota_exceeded" ? 409 : 429,
-      message: uploadLimitMessages[decision.reason],
-      errorCategory: decision.errorCategory,
-      headers: retryAfter,
-    });
+    return rejectByLimit(decision);
   }
 
   const reservation = decision;

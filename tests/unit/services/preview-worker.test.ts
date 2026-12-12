@@ -102,6 +102,7 @@ function createHarness(options: {
   savePreview?: () => Promise<void>;
   recordPreviewResult?: () => Promise<boolean>;
   deleteMessage?: () => Promise<void>;
+  discardPreview?: () => Promise<void>;
   maxDequeueCount?: number;
 } = {}): Harness {
   const logged: OperationLogEvent[] = [];
@@ -172,6 +173,9 @@ function createHarness(options: {
       discardPreview: async (id, signal) => {
         signals.discardPreview.push(signal);
         assertUsable(signal);
+        if (options.discardPreview) {
+          await options.discardPreview();
+        }
         discarded.push(id);
       },
       recordPreviewResult: async (input, signal) => {
@@ -271,6 +275,43 @@ describe("資料の状態による分岐", () => {
     expect(harness.captureCalls).toBe(0);
     expect(harness.recorded).toEqual([]);
     expect(harness.deleted).toHaveLength(1);
+  });
+
+  it("削除済み・未存在の資料の再配信では残っているプレビュー画像を消す", async () => {
+    for (const document of [null, { isActive: false, previewStatus: "pending" as const }]) {
+      const harness = createHarness({ document });
+
+      const result = await runPreviewWorkerOnce(harness.dependencies);
+
+      expect(result.outcome).toBe("skipped");
+      expect(harness.discarded).toEqual([documentId]);
+      expect(harness.deleted).toHaveLength(1);
+    }
+  });
+
+  it("プレビュー画像を消せなかった場合はメッセージを残して再配信を待つ", async () => {
+    const harness = createHarness({
+      document: { isActive: false, previewStatus: "pending" },
+      discardPreview: async () => {
+        throw new Error("storage unavailable");
+      },
+    });
+
+    const result = await runPreviewWorkerOnce(harness.dependencies);
+
+    expect(result.outcome).toBe("retry_scheduled");
+    expect(harness.captureCalls).toBe(0);
+    expect(harness.deleted).toEqual([]);
+  });
+
+  it("有効な資料ではプレビュー画像を消さない", async () => {
+    for (const previewStatus of ["ready", "failed", null] as const) {
+      const harness = createHarness({ document: { isActive: true, previewStatus } });
+
+      await runPreviewWorkerOnce(harness.dependencies);
+
+      expect(harness.discarded).toEqual([]);
+    }
   });
 
   it("既にreadyの資料は撮影し直さない(重複配信への冪等性)", async () => {

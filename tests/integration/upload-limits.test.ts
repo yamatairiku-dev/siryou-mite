@@ -8,6 +8,7 @@ import { closePool, getPool, runInTransaction } from "~/lib/db/pool.server";
 import {
   isLockWaitTimeoutError,
   auditErrorCategoryForRejection,
+  precheckUploadRate,
   releaseUploadSlot,
   reserveUploadSlotWithin,
   systemUploadLockKey,
@@ -425,6 +426,66 @@ describe("同時実行制限(設計 §6.1「同時アップロードは1件ま�
         client,
       ),
     ).toBe(false);
+  });
+});
+
+describe("本文を読む前の事前判定(precheckUploadRate、レビュー指摘)", () => {
+  const owner = "owner-precheck";
+
+  async function precheck(overrides: Partial<UploadLimitsInput> = {}) {
+    // 本番と同じくPoolの1接続で実行し、テスト専用schemaへ`search_path`を向ける。
+    const pooled = await getPool().connect();
+    try {
+      await pooled.query(`SET search_path TO "${schema}"`);
+      return await precheckUploadRate(
+        { ownerSubjectId: owner },
+        uploadLimitsFromEnv(overrides),
+        pooled,
+      );
+    } finally {
+      await pooled.query("RESET search_path");
+      pooled.release();
+    }
+  }
+
+  it("上限に触れていなければ受け付け、枠は確保しない", async () => {
+    expect(await precheck()).toEqual({ allowed: true });
+
+    const attempts = await client.query("SELECT count(*)::int AS n FROM upload_attempts");
+    expect(attempts.rows[0].n).toBe(0);
+  });
+
+  it("進行中の試行があれば同時実行として拒否する", async () => {
+    const decision = await reserve({ ownerSubjectId: owner, byteSize: 10 });
+    expect(decision.allowed).toBe(true);
+
+    expect(await precheck()).toMatchObject({
+      allowed: false,
+      reason: "concurrent_upload_in_progress",
+      errorCategory: "rate_limited",
+    });
+  });
+
+  it("窓の中で上限回数に達していれば頻度として拒否する", async () => {
+    const limits = { uploadRateLimitPerMinute: 2 } satisfies Partial<UploadLimitsInput>;
+    for (let i = 0; i < 2; i += 1) {
+      expect((await reserveAndRelease({ ownerSubjectId: owner, byteSize: 1 }, limits)).allowed).toBe(true);
+    }
+
+    const rejected = await precheck(limits);
+    expect(rejected).toMatchObject({
+      allowed: false,
+      reason: "rate_limit_exceeded",
+      errorCategory: "rate_limited",
+    });
+    expect(rejected.allowed === false && rejected.retryAfterSeconds).toBeGreaterThan(0);
+  });
+
+  it("件数・容量の上限は事前判定では扱わない(実byte数が要るため本判定で行う)", async () => {
+    await addActiveDocument(owner, 10);
+    expect(
+      await precheck({ maxActiveDocumentsPerUser: 1, maxTotalBytesPerUser: 5 }),
+    ).toEqual({ allowed: true });
   });
 });
 

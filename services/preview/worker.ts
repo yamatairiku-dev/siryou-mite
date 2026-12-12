@@ -384,6 +384,16 @@ async function processMessage(
   // 削除済み・未存在の資料のHTMLは取得しない(設計 §10.4)。再配信されても
   // 同じ判断になるため、メッセージは削除する。
   if (!document || !document.isActive || document.previewStatus === null) {
+    if (!document || !document.isActive) {
+      // 撮影中に削除され、下の`!stored`の後始末にも失敗した場合、メッセージは
+      // 再配信されてここへ来る。ここで消さないとプレビュー画像だけが残り続けるため、
+      // 削除済み資料のプレビューは毎回消す(Blob削除は冪等)。失敗した場合は
+      // メッセージを残し、再配信で消し直す。
+      const finalizeSignal = AbortSignal.timeout(PREVIEW_FINALIZE_TIMEOUT_MS);
+      await step("storage_failed", finalizeSignal, () =>
+        dependencies.discardPreview(documentId, finalizeSignal),
+      );
+    }
     await deleteMessageQuietly(dependencies, envelope, correlationId, documentId);
     dependencies.logger.logOperationEvent({
       event: "preview_generation_skipped",

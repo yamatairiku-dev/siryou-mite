@@ -448,3 +448,21 @@
 - 見直し(2026-11-20): stagingの費用を確認したところ、カスタムコンテナのセッションプールは専用のE16インスタンス(16 vCPU・128GiB)で動き、待機セッション1つでもインスタンス1台が常時課金されていた(11/18〜20の実績で1日約5,900円、月約18万円。staging全体の約8割)。待機セッション0は`SessionPoolInvalidReadySessionInstances`(0より大きい値が必須)でAzureに拒否された。設計時の「1 vCPU・2GB分が常時かかる」という見積もりは誤りだった。stagingのセッションプールは同日に削除した
 - 回答(2026-11-20 人の回答): 撮影サービスをAzure Container Instances(標準SKU、常駐、1 vCPU・2GB)へ移す。コンテナを使い回すため、Chromium sandboxが破られた場合に、コンテナが再起動するまでの間に撮影する他の資料のHTMLを見る・プレビュー画像を差し替えることがあり得るが、この残留リスクを受け入れる(外向きの通信と業務データの権限が無いため外部への持ち出しは起きない)。コンテナの定期的な作り直しは行わない。Preview Jobとの通信はTLS(自己署名証明書をPreview Jobが固定で信頼する、有効期限10年)と共有トークンにし、設計§9.5の「サービス間通信はTLS」を守る。撮影サービスは専用サブネット(snet-aci)に置き、NSGで受信をsnet-caeからの8443だけ、外向きをすべて拒否にする。変更: `infra/modules/preview-renderer-aci.bicep`(新規)、`infra/modules/{network,container-apps}.bicep`、`infra/main.bicep`、`infra/parameters/staging.bicepparam`、`infra/scripts/generate-renderer-tls.mjs`(新規)、`services/preview-renderer/{env,server,index}.ts`、`services/preview/{renderer-client,env,dependencies,index}.ts`、設計§7.5・§7.6・§8・§9.1・§9.5・§21、ARCHITECTURE、OPERATIONS、README、RELEASE_CHECKLIST
 - 追記(2026-11-20 人の回答): VNet内のACIはプライベートIPを指定できなかった(Bicepで`10.40.4.4`を指定しても無視され、別のIPが割り当てられた)。BicepはACIに実際に割り当てられたIPをPreview Jobへ渡し、証明書のSANはIPではなく固定のDNS名`preview-renderer.siryou-mite.internal`にして、Preview Jobはその名前で検証する。コンテナグループが別のホストへ移されてIPが変わった場合は、再デプロイするまでプレビュー生成が失敗する(preview-failedアラートで気付く)ことを受け入れる。本番前に、IPの変化へ自動で追従する仕組み(private DNSへの自動登録など)を検討する余地がある。
+
+### Q-067 [未回答] レビュー指摘: アップロードの頻度・同時実行を本文を読む前にも判定する
+- 状況: 2026-12-12のコードレビューで、上限判定より先に本文(最大10MB)を読むため、上限に触れている利用者の連打でもWebのメモリとCPUを使わせられると指摘された。Q-013で「本文を読んでから判定する」順を承認済みのため、その順は変えずに前段を足した
+- 置いた仮定: (1)本文を読む前に、byte数に依存しない頻度と同時実行だけを`upload_attempts`から読み取りで判定する(`precheckUploadRate`。lockは取らず枠も確保しない。上限を守る判定は従来どおり読み込み後の`reserveUploadSlot`) (2)DBの事前判定は並行して届いた要求を両方通し得るため、同じインスタンス内で同じ利用者が同時に本文を読める要求の数を`MAX_CONCURRENT_UPLOADS_PER_USER`(既定1)に抑える。超えた要求は本文を読まずに429(`concurrent_upload_in_progress`、`Retry-After: 1`)で拒否し、拒否として監査する (3)インスタンスをまたぐ同時の読み込みはDB側の判定に任せる(インスタンス数×上限までは同時に読み得る)
+- 影響範囲: `app/lib/db/upload-limits.server.ts`、`app/lib/upload/upload.server.ts`、設計§10.1、`tests/unit/upload/upload.server.test.ts`、`tests/integration/upload-limits.test.ts`、`tests/integration/document-upload.test.ts`。利用者から見える変化は、送信中の同じ利用者の2件目が、従来の「本文を送り終えてから429」ではなく「すぐに429」になること
+- 回答:
+
+### Q-068 [未回答] レビュー指摘: `parse5`とブラウザの解釈の差によるHTML検査の見逃し
+- 状況: 2026-12-12のコードレビューで、(1)SVGの`<set>`・`<animate>`で`href`を後から禁止scheme(`ms-settings:`など)へ書き換える書き方、(2)`<select>`の中の`<a>`を検査していないことを、実際の検査関数で確認した。`parse5`は`<select>`の中の`<a>`・`<div>`などを捨てるが、新しいChromium系ブラウザ(Edgeを含む)は`<select>`の中身をそのまま描画する
+- 置いた仮定: (1)`attributeName`が`href`(`xlink:href`を含む)のSVG`<set>`・`<animate>`は、`to`・`from`・`by`・`values`の値を、リンクとしても読み込みとしても許可される値だけ受け付ける。対象がリンクか画像かは表示時まで確定しないためfail closedにした。そのため`https://`への書き換えも`external_resource`で拒否する (2)`<select>`を含む文書は、`<select>`を`<div>`へ読み替えた写しでも検査する。アップロードされたHTMLは書き換えない。写しの構文誤りは警告に数えない
+- 影響範囲: `app/lib/html/inspection.server.ts`、`tests/unit/html/inspection.server.test.ts`。Edgeで実際にリンクが開くかは未確認(作業環境にブラウザを入れられなかった)
+- 回答:
+
+### Q-069 [未回答] レビュー指摘: 軽微な指摘のうちアプリ側で直したもの
+- 状況: 2026-12-12のコードレビューの軽微な指摘
+- 置いた仮定: (1)`safeInternalPath`は`\`・制御文字を含む戻り先を拒否し、URLパーサーで同じオリジンに収まることを確かめる (2)Webの環境変数で`DISPLAY_ORIGIN`が`APP_ORIGIN`と同じなら起動しない。本番では両方`https://`を必須にする(`AUTH_MODE`は本番で`easyauth`必須の検査が既にある) (3)監査履歴の検索では、削除済み・未存在の資料IDを`admin_operation`の監査へ残さない。残すと、検索のたびにその資料の最小メタデータのpurge(設計§16)が1年ずつ延びるため (4)root loaderがブラウザへ渡す利用者情報を名前だけにする (5)ファイル名の双方向制御文字・ゼロ幅文字を`invalid_file_name`で拒否し、`title`からは取り除く(設計§6.1へ追記)
+- 影響範囲: `app/lib/session.server.ts`、`app/lib/env.server.ts`、`app/lib/admin/audit-search.server.ts`、`app/root.tsx`、`app/lib/html/inspection.server.ts`、`docs/OPERATIONS.md`、設計§6.1と各テスト。インフラ側の指摘(DBロールの分離、NSGの外向き通信、撮影サービスのトークン、imageとActionsの固定、Dockerfileの書き込み権限)はBicep・デプロイの作業として別に扱うため、コードは変えていない
+- 回答:

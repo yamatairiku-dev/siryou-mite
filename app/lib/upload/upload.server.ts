@@ -196,10 +196,6 @@ function jsonResponse(body: unknown, status: number, headers: HeadersInit = {}) 
 }
 
 /**
- * アップロード要求を処理する。認証に失敗した場合は`requireUser`が
- * ログイン画面へのredirect、権限不足は403 Responseをthrowする(設計 §7.1)。
- */
-/**
  * 利用者ごとに、本文を読んでから枠の確保が決まるまでの要求の数(インスタンス内)。
  * 枠を確保した後の同時実行はDBの`upload_attempts`で数える。
  */
@@ -228,6 +224,10 @@ function enterBodyRead(ownerSubjectId: string, max: number): (() => void) | null
   };
 }
 
+/**
+ * アップロード要求を処理する。認証に失敗した場合は`requireUser`が
+ * ログイン画面へのredirect、権限不足は403 Responseをthrowする(設計 §7.1)。
+ */
 export async function handleDocumentUpload(
   request: Request,
   overrides: Partial<UploadDependencies> = {},

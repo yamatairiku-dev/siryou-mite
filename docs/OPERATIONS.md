@@ -169,7 +169,7 @@ Chromiumを含む専用image(`Dockerfile.preview`)は撮影サービス(`service
 Node.js用imageで`node build/services/preview/index.js`を実行し、Chromiumを持ちません。
 撮影サービスの起動commandはimageの既定CMD(`node build/services/preview-renderer/index.js`)です。
 
-- base imageは`mcr.microsoft.com/playwright:v1.65.0-noble`で、tagは`package.json`の
+- base imageは`mcr.microsoft.com/playwright:v1.65.1-noble`で、tagは`package.json`の
   `@playwright/test`のversionと**必ず一致**させます。`@playwright/test`を更新するときは
   同じPRでbase imageのtagも上げます(不一致だと撮影サービスの起動時にbrowserが見つからず
   失敗します)。一致は単体テスト(`tests/unit/services/preview-image-version.test.ts`)が

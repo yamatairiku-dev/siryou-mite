@@ -246,7 +246,8 @@ Content-Type、拡張子、ファイル名は信用せず、サーバー側で�
 上記に加え、次の場合も拒否する。
 
 - ファイル名が255文字を超える(`file_name_too_long`)
-- ファイル名に制御文字またはパス区切りを含む(`invalid_file_name`)
+- ファイル名に制御文字(双方向制御文字・ゼロ幅文字を含む)またはパス区切りを含む
+  (`invalid_file_name`)。`title`の双方向制御文字・ゼロ幅文字は拒否せず、表示用文字列から取り除く
 - 要素の入れ子が512段、または要素数が50万を超える(`excessive_complexity`)。
   HTML解析の計算量とメモリが増え続けることを防ぐため
 
@@ -676,7 +677,9 @@ sandbox allow-popups allow-popups-to-escape-sandbox;
 2. `assertSameOrigin(request)`で同一オリジンを検証する。
 3. PostgreSQL transactionとadvisory lockを使い、ユーザー・システム単位の件数と
    容量、ユーザー単位の頻度と同時実行制限を競合なく確認する。システム全体の
-   upload判定は直列化する。
+   upload判定は直列化する。容量の判定には実byte数が要るため、枠の確保は4.の
+   読み込み後に行う(Q-013)。byte数に依存しない頻度と同時実行は、本文を読む前にも
+   判定し、上限に触れている要求は本文を読まずに拒否する(Q-067)。
 4. raw bodyと`X-File-Name`をZodとstreaming上限で検証し、拡張子、サイズ、UTF-8、
    空ファイルを確認する。
 5. `parse5`でbrowser相当のtreeへ解析し、`meta refresh`、`base href`、相対リンク、

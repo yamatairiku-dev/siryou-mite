@@ -354,7 +354,61 @@ type PendingDocument = {
   html: string;
   /** 最上位は0。`iframe srcdoc`の中身は1段深い。 */
   depth: number;
+  /**
+   * `<select>`を`<div>`へ読み替えた再検査用の文書かどうか。
+   * `parse5`は`<select>`の中の`<a>`・`<div>`などを捨てるが、新しいChromium系
+   * ブラウザ(Edgeを含む)は`<select>`の中身をそのまま描画する。捨てられた要素の
+   * 属性も検査できるよう、`<select>`を含む文書は読み替えた文書でも検査する。
+   */
+  selectRewritten?: boolean;
 };
+
+/** 開始・終了タグとしての`select`(`selectedcontent`などの別要素は含めない)。 */
+const selectTagPattern = /<(\/?)select(?=[\s/>])/gi;
+
+/**
+ * `<select>`を`<div>`へ読み替える。読み替えは再検査用の写しだけに使い、
+ * アップロードされたHTMLは書き換えない(設計 §6.2)。
+ * `script`の中身やコメントの中の文字列も読み替わるが、どちらも解析結果は
+ * 変わらないため、検出漏れの方向には働かない。
+ */
+function containsSelectTag(html: string): boolean {
+  return /<\/?select(?=[\s/>])/i.test(html);
+}
+
+function rewriteSelectAsDiv(html: string): string {
+  return html.replace(selectTagPattern, "<$1div");
+}
+
+/** SVGのアニメーションで属性値を書き換える要素(`set`・`animate`)。 */
+const svgAnimationElements = new Set(["set", "animate"]);
+
+/**
+ * `values`(`;`区切り)と`from`・`to`・`by`から、アニメーションが設定する値を取り出す。
+ */
+function svgAnimationValues(element: Element): string[] {
+  const values: string[] = [];
+  for (const name of ["to", "from", "by"]) {
+    const value = attributeValue(element, name);
+    if (value !== undefined) {
+      values.push(value);
+    }
+  }
+  const list = attributeValue(element, "values");
+  if (list !== undefined) {
+    values.push(...list.split(";"));
+  }
+  return values;
+}
+
+/** アニメーションの対象属性が`href`(`xlink:href`を含む)かどうか。 */
+function animatesHref(element: Element): boolean {
+  const attributeName = attributeValue(element, "attributeName");
+  if (attributeName === undefined) {
+    return false;
+  }
+  return attributeName.trim().toLowerCase().replace(/^xlink:/, "") === "href";
+}
 
 class HtmlDocumentInspector {
   private readonly findings: Findings;
@@ -388,7 +442,7 @@ class HtmlDocumentInspector {
       if (!current) {
         break;
       }
-      if (current.depth > 0) {
+      if (current.depth > 0 && !current.selectRewritten) {
         if (current.depth > MAX_SRCDOC_DEPTH || current.html.length > budget) {
           // 検査しなかった`srcdoc`の中身は表示時にCSPとsandboxで遮断される(設計 §6.2)。
           continue;
@@ -402,8 +456,17 @@ class HtmlDocumentInspector {
           // 表示時はsandboxでJavaScriptを無効化するため、`noscript`の中身も
           // markupとして解釈される。同じ条件で外部resourceを検出する。
           scriptingEnabled: false,
-          treeAdapter: createLimitedTreeAdapter(this.limits, this.budget),
+          // 読み替えた写しは元の文書と同じ大きさのため、要素数は別に数える
+          // (元の文書で上限内なら、写しの解析で誤って拒否しない)。
+          treeAdapter: createLimitedTreeAdapter(
+            this.limits,
+            current.selectRewritten ? { elementCount: 0 } : this.budget,
+          ),
           onParseError: () => {
+            // 読み替えた写しの構文誤りは元の文書で警告済みのため数えない。
+            if (current.selectRewritten) {
+              return;
+            }
             // 通常のHTML構文誤りは警告(設計 §10.1(5))。位置と内容は残さない。
             this.findings.warn("html_syntax_error");
           },
@@ -421,6 +484,17 @@ class HtmlDocumentInspector {
 
       this.currentDepth = current.depth;
       this.walk(document, current.depth === 0);
+      if (!current.selectRewritten && containsSelectTag(current.html)) {
+        // 続けて写しを検査する。写しには元の文書の`srcdoc`も`<select>`の中の
+        // `srcdoc`も含まれるため、入れ子の文書は写しの側からだけ積む。
+        this.nested.length = 0;
+        queue.unshift({
+          html: rewriteSelectAsDiv(current.html),
+          depth: current.depth,
+          selectRewritten: true,
+        });
+        continue;
+      }
       // 展開(`...`)で渡すとsrcdocが多い入力でcall stackを超えるため、1件ずつ積む。
       for (const nestedDocument of this.nested.splice(0)) {
         if (queue.length >= MAX_SRCDOC_DOCUMENTS) {
@@ -560,6 +634,10 @@ class HtmlDocumentInspector {
         (tagName === "area" && isHtmlElement))
     ) {
       this.recordExternalLinkTarget(element);
+    }
+
+    if (isSvgElement && svgAnimationElements.has(tagName) && animatesHref(element)) {
+      this.inspectAnimatedHref(element);
     }
 
     if (tagName === "script") {
@@ -702,6 +780,19 @@ class HtmlDocumentInspector {
     }
   }
 
+  /**
+   * SVGの`<set>`・`<animate>`で後から設定される`href`を検査する。
+   * 対象がリンク(`<a>`)か読み込み(`<image>`・`<use>`など)かは表示時まで
+   * 確定しないため、リンクとしても読み込みとしても許可される値だけを受け付ける
+   * (fail closed。設計 §6.2)。
+   */
+  private inspectAnimatedHref(element: Element): void {
+    for (const value of svgAnimationValues(element)) {
+      this.inspectLinkUrl(value);
+      this.inspectResourceUrl(value);
+    }
+  }
+
   private inspectCss(css: string): void {
     for (const url of extractCssUrls(css)) {
       this.inspectResourceUrl(url);
@@ -767,9 +858,25 @@ class HtmlDocumentInspector {
   }
 }
 
+/**
+ * 表示の向きを変える制御文字(双方向制御)と、見えない文字(ゼロ幅文字・BOM)。
+ * `資料<U+202E>lmth.exe`のように、表示上の文字列と実際の文字列を食い違わせる
+ * 偽装に使われるため、表示用文字列には含めない(設計 §6.1)。
+ */
+const invisibleFormatCharacterPattern =
+  /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/u;
+const invisibleFormatCharacterGlobalPattern = new RegExp(
+  invisibleFormatCharacterPattern.source,
+  "gu",
+);
+
 /** 表示用文字列として空白を正規化し、長さを制限する(HTMLとして解釈しない)。 */
 function toDisplayText(value: string, maxLength: number): string | null {
-  const normalized = value.replace(/\s+/g, " ").trim();
+  // `title`は資料の中身のため拒否理由にはせず、見えない制御文字だけを取り除く。
+  const normalized = value
+    .replace(invisibleFormatCharacterGlobalPattern, "")
+    .replace(/\s+/g, " ")
+    .trim();
   if (normalized === "") {
     return null;
   }
@@ -783,13 +890,19 @@ function inspectFileName(
   findings: Findings,
 ): string | null {
   const trimmed = fileName.trim();
-  // 制御文字(C0とDEL)、パス区切りを含むファイル名は表示用文字列として受け付けない。
+  // 制御文字(C0とDEL)、双方向制御・ゼロ幅文字、パス区切りを含むファイル名は
+  // 表示用文字列として受け付けない。
   const hasControlCharacter = Array.from(fileName).some((character) => {
     const code = character.codePointAt(0) ?? 0;
     return code < 0x20 || code === 0x7f;
   });
 
-  if (trimmed === "" || hasControlCharacter || /[/\\]/.test(trimmed)) {
+  if (
+    trimmed === "" ||
+    hasControlCharacter ||
+    invisibleFormatCharacterPattern.test(fileName) ||
+    /[/\\]/.test(trimmed)
+  ) {
     findings.reject("invalid_file_name");
     return null;
   }

@@ -7,10 +7,12 @@ import { closePool, getPool, runInTransaction, type Queryable } from "~/lib/db/p
 import {
   isLockWaitTimeoutError,
   auditErrorCategoryForRejection,
+  precheckUploadRate,
   releaseUploadSlot,
   reserveUploadSlotWithin,
   uploadLimitsFromEnv,
   type UploadLimitsInput,
+  type UploadPrecheckDecision,
   type UploadSlotDecision,
 } from "~/lib/db/upload-limits.server";
 import {
@@ -149,10 +151,26 @@ async function reserveInSchema(input: {
   }
 }
 
+/** 本文を読む前の事前判定(`precheckUploadRate`)をテスト専用schemaで実行する。 */
+async function precheckInSchema(input: {
+  ownerSubjectId: string;
+}): Promise<UploadPrecheckDecision> {
+  const poolClient = await getPool().connect();
+  try {
+    return await runInTransaction(poolClient, async () => {
+      await poolClient.query(`SET LOCAL search_path TO "${schema}"`);
+      return precheckUploadRate(input, uploadLimitsFromEnv(limitOverrides), poolClient);
+    });
+  } finally {
+    poolClient.release();
+  }
+}
+
 function integrationDependencies(
   overrides: Partial<UploadDependencies> = {},
 ): Partial<UploadDependencies> {
   return {
+    precheckUploadRate: precheckInSchema,
     reserveUploadSlot: reserveInSchema,
     releaseUploadSlot: (params) => releaseUploadSlot(params, client),
     withTransaction: withSchemaTransaction,

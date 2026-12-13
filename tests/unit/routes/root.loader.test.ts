@@ -41,6 +41,12 @@ describe("root loader", () => {
     expect((await load(userWith(["User"]))).canUseAdminScreen).toBe(false);
   });
 
+  it("ブラウザへ渡す利用者情報は画面で使う名前だけにする", async () => {
+    const data = await load(userWith(["Admin"]));
+    expect(data.user).toEqual({ name: "利用者 太郎" });
+    expect(JSON.stringify(data)).not.toMatch(/oid-root-test|tenant-001|user@example\.com|ZAA535/);
+  });
+
   it("Adminロールがあれば管理画面への導線を出す", async () => {
     expect((await load(userWith(["Admin"]))).canUseAdminScreen).toBe(true);
   });

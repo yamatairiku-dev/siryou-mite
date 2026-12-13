@@ -26,6 +26,7 @@ const validEasyAuthEnvironment: NodeJS.ProcessEnv = {
   ...baseEnvironment,
   NODE_ENV: "production",
   APP_ORIGIN: "https://app.example.com",
+  DISPLAY_ORIGIN: "https://display.example.net",
   AUTH_MODE: "easyauth",
   ENTRA_TENANT_ID: "tenant-id",
   AZURE_STORAGE_ACCOUNT_NAME: "storageaccount1",
@@ -283,6 +284,34 @@ describe("parseEnvironment", () => {
       }),
     ).toThrow("AZURE_STORAGE_ACCOUNT_NAME");
   });
+
+  it("DISPLAY_ORIGINがAPP_ORIGINと同じオリジンの設定を拒否する(設計 §7.2)", () => {
+    expect(() =>
+      parseEnvironment({
+        ...baseEnvironment,
+        DISPLAY_ORIGIN: "http://localhost:3000",
+      }),
+    ).toThrow(/DISPLAY_ORIGIN は APP_ORIGIN と異なるオリジン/);
+    // 末尾スラッシュや大文字の違いはoriginの正規化後に比べる。
+    expect(() =>
+      parseEnvironment({
+        ...validEasyAuthEnvironment,
+        DISPLAY_ORIGIN: "https://APP.example.com/",
+      }),
+    ).toThrow(/DISPLAY_ORIGIN は APP_ORIGIN と異なるオリジン/);
+  });
+
+  it.each(["APP_ORIGIN", "DISPLAY_ORIGIN"])(
+    "本番環境では%sにhttpsを必須とする",
+    (key) => {
+      expect(() =>
+        parseEnvironment({
+          ...validEasyAuthEnvironment,
+          [key]: "http://insecure.example.org",
+        }),
+      ).toThrow(new RegExp(`本番環境では ${key} に https`));
+    },
+  );
 
   it("AZURE_STORAGE_ACCOUNT_NAMEが空文字の場合は未設定として扱う", () => {
     const result = parseEnvironment({

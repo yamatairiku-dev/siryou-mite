@@ -64,6 +64,20 @@ vi.mock("~/lib/db/audit-events.server", async (importOriginal) => {
   };
 });
 
+const findDocumentByIdMock = vi.fn<
+  (documentId: string, tx: Queryable) => Promise<{ status: string } | null>
+>();
+
+vi.mock("~/lib/db/documents.server", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("~/lib/db/documents.server")>();
+  return {
+    ...actual,
+    findDocumentById: (documentId: string, executor: Queryable) =>
+      findDocumentByIdMock(documentId, executor),
+  };
+});
+
 const { loader, default: AdminAudit } = await import("~/routes/admin.audit");
 
 const origin = "http://localhost:3000";
@@ -154,6 +168,8 @@ beforeEach(() => {
   searchAuditEventsMock.mockResolvedValue({ events: [], nextCursor: null });
   insertAuditEventMock.mockReset();
   insertAuditEventMock.mockResolvedValue({});
+  findDocumentByIdMock.mockReset();
+  findDocumentByIdMock.mockResolvedValue({ status: "active" });
   // 実装の`console.log`(運用ログ)でテスト出力を汚さない。
   logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 });
@@ -450,6 +466,23 @@ describe("監査履歴閲覧の監査", () => {
     await searchAs(adminUser, `?documentId=${DOCUMENT_ID}`);
 
     expect(lastAuditInput().documentId).toBe(DOCUMENT_ID);
+  });
+
+  it("削除済み資料のIDは監査へ残さない(資料メタデータのpurgeを遅らせない。設計 §16)", async () => {
+    searchAuditEventsMock.mockResolvedValue({
+      events: [auditEventRecord({ action: "delete" })],
+      nextCursor: null,
+    });
+
+    for (const document of [{ status: "deleted" }, null]) {
+      findDocumentByIdMock.mockResolvedValue(document);
+
+      await searchAs(adminUser, `?documentId=${DOCUMENT_ID}`);
+
+      expect(lastAuditInput().documentId).toBeNull();
+      // 資料の状態は検索・監査と同じトランザクションで確認する。
+      expect(findDocumentByIdMock.mock.calls.at(-1)).toEqual([DOCUMENT_ID, tx]);
+    }
   });
 
   it("資料IDで検索しても該当が無ければ`document_id = null`で記録する", async () => {

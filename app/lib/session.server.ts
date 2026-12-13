@@ -114,9 +114,33 @@ function getDevSessionStorage() {
   });
 }
 
+/**
+ * ログイン後の戻り先として、アプリ内のpathだけを受け付ける(open redirect対策)。
+ *
+ * ブラウザは`\`を`/`として扱い、tab・改行を取り除いてからURLを解釈するため、
+ * `/\evil.example`や`/\t/evil.example`は外部サイトへの移動になる。先頭の文字だけで
+ * 判定せず、これらの文字を含む値は拒否したうえで、標準のURLパーサーで同じ
+ * オリジンに収まることを確かめる。
+ */
 export function safeInternalPath(value: string | null | undefined): string {
+  const fallback = "/app";
   if (!value || !value.startsWith("/") || value.startsWith("//")) {
-    return "/app";
+    return fallback;
   }
-  return value;
+  // `\`と制御文字(tab・改行を含む)を含む戻り先は、正規化の差で外部へ出られるため拒否する。
+  if (/[\\\u0000-\u001f\u007f]/.test(value)) {
+    return fallback;
+  }
+
+  const base = "http://internal.invalid";
+  let url: URL;
+  try {
+    url = new URL(value, base);
+  } catch {
+    return fallback;
+  }
+  if (url.origin !== base) {
+    return fallback;
+  }
+  return `${url.pathname}${url.search}${url.hash}`;
 }

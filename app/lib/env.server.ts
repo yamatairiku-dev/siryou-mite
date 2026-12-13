@@ -254,6 +254,29 @@ const schema = z
       });
     }
 
+    // 表示サービスはアップロードされたHTMLをアプリとは別のオリジンで表示し、
+    // アプリのCookieとDOMへ触れさせない(設計 §7.2, §9.1)。同じオリジンを
+    // 設定すると、この隔離が設定だけで無効になるため起動させない。
+    if (value.DISPLAY_ORIGIN === value.APP_ORIGIN) {
+      context.addIssue({
+        code: "custom",
+        path: ["DISPLAY_ORIGIN"],
+        message: "DISPLAY_ORIGIN は APP_ORIGIN と異なるオリジンである必要があります",
+      });
+    }
+
+    if (value.NODE_ENV === "production") {
+      for (const key of ["APP_ORIGIN", "DISPLAY_ORIGIN"] as const) {
+        if (!value[key].startsWith("https://")) {
+          context.addIssue({
+            code: "custom",
+            path: [key],
+            message: `本番環境では ${key} に https のオリジンが必要です`,
+          });
+        }
+      }
+    }
+
     validateDatabaseConfig(value, context);
 
     const hasConnectionString = Boolean(value.AZURE_STORAGE_CONNECTION_STRING);

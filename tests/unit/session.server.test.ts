@@ -20,6 +20,7 @@ const testUser: AppUser = {
 describe("safeInternalPath", () => {
   it("アプリ内部のパスを許可する", () => {
     expect(safeInternalPath("/app?tab=profile")).toBe("/app?tab=profile");
+    expect(safeInternalPath("/documents/abc#top")).toBe("/documents/abc#top");
   });
 
   it.each([
@@ -27,7 +28,12 @@ describe("safeInternalPath", () => {
     ["", "/app"],
     ["https://attacker.example", "/app"],
     ["//attacker.example", "/app"],
-  ])("%s を安全な既定値へ変換する", (input, expected) => {
+    ["/\\attacker.example", "/app"],
+    ["/\\/attacker.example", "/app"],
+    ["/\t/attacker.example", "/app"],
+    ["/\n/attacker.example", "/app"],
+    ["app", "/app"],
+  ])("%j を安全な既定値へ変換する", (input, expected) => {
     expect(safeInternalPath(input)).toBe(expected);
   });
 });

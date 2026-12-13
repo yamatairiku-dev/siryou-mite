@@ -23,7 +23,10 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await getUser(request);
   return {
     appName: env.APP_NAME,
-    user,
+    // loaderの戻り値は全ページのHTMLへ埋め込まれ、ブラウザから読める。画面の
+    // ヘッダーが使うのは名前だけのため、oid・tenant・ロール・所属・メールアドレスは
+    // 送らない(個人情報を必要以上にブラウザへ出さない)。
+    user: user ? { name: user.name } : null,
     // 管理画面への導線を出すかどうか(設計 §5.6, §5.7)。表示制御であって認可ではなく、
     // `/admin/documents`・`/admin/audit`のloaderが必ず`requireAdmin`で判定する。
     canUseAdminScreen: user ? isAdmin(user) : false,

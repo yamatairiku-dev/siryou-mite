@@ -39,6 +39,7 @@ import {
   type AuditResult,
   type SearchAuditEventsOptions,
 } from "~/lib/db/audit-events.server";
+import { findDocumentById } from "~/lib/db/documents.server";
 import { withTransaction, type Queryable } from "~/lib/db/pool.server";
 import { logOperationEvent } from "~/lib/log.server";
 import { securityHeaders } from "~/lib/security.server";
@@ -133,6 +134,8 @@ export type AdminAuditSearchDependencies = {
     tx: Queryable,
   ): Promise<AuditEventPage>;
   insertAuditEvent(input: AuditEventInput, tx: Queryable): Promise<unknown>;
+  /** 資料が`active`かどうか(削除済み・未存在は`false`)。 */
+  isActiveDocument(documentId: string, tx: Queryable): Promise<boolean>;
 };
 
 export const defaultAdminAuditSearchDependencies: AdminAuditSearchDependencies =
@@ -140,6 +143,8 @@ export const defaultAdminAuditSearchDependencies: AdminAuditSearchDependencies =
     withTransaction: (run) => withTransaction(run),
     searchAuditEvents: (options, tx) => searchAuditEvents(options, tx),
     insertAuditEvent,
+    isActiveDocument: async (documentId, tx) =>
+      (await findDocumentById(documentId, tx))?.status === "active",
   };
 
 /** メールアドレス形式でないclaim(UPNなど)は保存しない(QUESTIONS Q-016, Q-020)。 */
@@ -149,9 +154,9 @@ function normalizeEmail(value: string): string | null {
 }
 
 /**
- * 監査へ残す資料ID。資料IDで絞り込み、その資料の監査行が実際に見つかったときだけ
+ * 監査へ残す資料IDの候補。資料IDで絞り込み、その資料の監査行が実際に見つかったときだけ
  * 残す(`audit_events.document_id`は`documents`へのFKで、未存在のIDは保存できない。
- * QUESTIONS Q-027と同じ方針)。
+ * QUESTIONS Q-027と同じ方針)。削除済み資料は呼び出し側で除く。
  */
 function auditedDocumentId(
   criteria: AdminAuditSearchCriteria,
@@ -258,6 +263,22 @@ export async function handleAdminAuditSearch(
     correlationId,
   } as const;
 
+  /**
+   * 削除済み資料のIDは監査へ残さない。削除済み資料の最小メタデータは、参照する
+   * 監査行がすべて保持期間(1年)を過ぎてからpurgeされる(設計 §16)。閲覧の
+   * 監査に資料IDを残すと、管理者が検索するたびにその資料の個人識別情報の削除が
+   * 1年ずつ先へ延びてしまう。
+   */
+  async function activeAuditedDocumentId(
+    documentId: string | null,
+    tx: Queryable,
+  ): Promise<string | null> {
+    if (documentId === null) {
+      return null;
+    }
+    return (await deps.isActiveDocument(documentId, tx)) ? documentId : null;
+  }
+
   let page: AuditEventPage;
   try {
     // 設計 §15.1「管理操作は業務更新と監査を同じDBトランザクションで保存する」
@@ -292,7 +313,10 @@ export async function handleAdminAuditSearch(
           result: "success",
           // 検索条件(検索対象の利用者・メールアドレス)は監査へ保存しない
           // (設計 §12.2。`audit_events`のschemaにも該当する項目は無い)。
-          documentId: auditedDocumentId(criteria, found),
+          documentId: await activeAuditedDocumentId(
+            auditedDocumentId(criteria, found),
+            tx,
+          ),
           errorCategory: null,
         },
         tx,

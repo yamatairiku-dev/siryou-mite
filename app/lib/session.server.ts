@@ -142,5 +142,8 @@ export function safeInternalPath(value: string | null | undefined): string {
   if (url.origin !== base) {
     return fallback;
   }
-  return `${url.pathname}${url.search}${url.hash}`;
+  // `/.//evil.example`や`/..//evil.example`は、URLとして整えると`//evil.example`になる。
+  // `//`で始まる値はブラウザが別のホストへの移動として扱うため、整えた後にも確かめる。
+  const path = `${url.pathname}${url.search}${url.hash}`;
+  return path.startsWith("//") ? fallback : path;
 }
